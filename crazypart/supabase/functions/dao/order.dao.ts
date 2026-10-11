@@ -89,7 +89,7 @@ export async function createOrderItemRecords(
         sku: item.sku,
         quantity: item.quantity,
         unit_price_paise: item.unitPricePaise,
-        total_price_paise: item.totalPricePaise,
+        line_total_paise: item.totalPricePaise,
     }));
 
     const { data, error } = await client

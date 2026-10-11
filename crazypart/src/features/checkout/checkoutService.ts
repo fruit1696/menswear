@@ -1,23 +1,53 @@
 import { requireSupabase } from "@/api/supabaseClient";
 
-export async function createPendingOrder(items, shippingAddress) {
-    const { data, error } = await requireSupabase().rpc("create_pending_order", {
-        p_items: items.map((item) => ({ product_id: item.productId, quantity: item.quantity })),
-        p_shipping_address: shippingAddress,
+export type CheckoutItemInput = {
+    productId: string;
+    quantity: number;
+};
+
+export type CheckoutSessionResponse = {
+    orderId: string;
+    orderNumber: string;
+    razorpayOrderId: string;
+    keyId: string;
+    amountPaise: number;
+    currency: string;
+};
+
+export type VerifyPaymentResponse = {
+    success: boolean;
+    orderId: string;
+};
+
+async function invokeApi<T>(path: string, options: { method?: string; body?: unknown } = {}): Promise<T> {
+    const supabase = requireSupabase();
+    const { data, error } = await supabase.functions.invoke(`api/${path}`, {
+        method: (options.method as any) || "POST",
+        body: options.body as any,
     });
 
-    if (error) throw error;
-    return data;
-}
+    if (error) {
+        if ((error as any).context?.json) {
+            try {
+                const json = await (error as any).context.json();
+                if (json?.error?.message || json?.message) {
+                    throw new Error(json.error?.message || json.message);
+                }
+            } catch (e: any) {
+                if (e?.message && e !== error) throw e;
+            }
+        }
+        throw new Error(error.message || "The payment service is currently unavailable.");
+    }
 
-async function invoke<T>(name: string, body: Record<string, unknown>): Promise<T> {
-    const { data, error } = await requireSupabase().functions.invoke(name, { body });
-    if (error) throw new Error(error.message || "The secure payment service is unavailable.");
-    if (data?.error) throw new Error(data.error);
+    if (data?.error) {
+        throw new Error(data.error.message || data.error);
+    }
+
     return data as T;
 }
 
-function loadRazorpay() {
+function loadRazorpay(): Promise<void> {
     if ((window as any).Razorpay) return Promise.resolve();
     return new Promise<void>((resolve, reject) => {
         const script = document.createElement("script");
@@ -29,39 +59,81 @@ function loadRazorpay() {
     });
 }
 
-export async function createOrderAndPay({ items, shippingAddress, customer }: { items: any[]; shippingAddress: any; customer: { name?: string; email?: string; phone?: string } }) {
-    const order = await createPendingOrder(items, shippingAddress) as any;
-    try {
-        const payment = await invoke<any>("create-order-payment", { order_id: order.id });
-        await loadRazorpay();
-        return await new Promise<any>((resolve, reject) => {
-            const razorpay = new (window as any).Razorpay({
-                key: payment.key_id,
-                amount: payment.amount,
-                currency: payment.currency,
-                order_id: payment.razorpay_order_id,
-                name: "Crazy Cutpiece",
-                description: `Order ${payment.order_number}`,
-                prefill: customer,
-                theme: { color: "#1E5E41" },
-                modal: { ondismiss: () => reject(new Error("Payment was cancelled.")) },
-                handler: async (response: Record<string, string>) => {
-                    try {
-                        resolve(await invoke("verify-order-payment", { order_id: order.id, ...response }));
-                    } catch (error) {
-                        reject(error);
-                    }
-                },
-            });
-            razorpay.on("payment.failed", (response: any) => reject(new Error(response.error?.description || "Payment failed.")));
-            razorpay.open();
+export async function createOrderAndPay({
+    items,
+    shippingAddress,
+    billingAddress,
+    customer,
+}: {
+    items: any[];
+    shippingAddress: any;
+    billingAddress?: any;
+    customer: { name?: string; email?: string; phone?: string };
+}): Promise<{ orderId: string; order_id: string; success: boolean }> {
+    const checkoutItems: CheckoutItemInput[] = items.map((item) => ({
+        productId: item.productId || item.product_id,
+        quantity: item.quantity,
+    }));
+
+    // Step 1: Initiate checkout session on backend (authoritative prices & Razorpay order)
+    const session = await invokeApi<CheckoutSessionResponse>("checkout", {
+        method: "POST",
+        body: {
+            items: checkoutItems,
+            shippingAddress,
+            billingAddress: billingAddress || shippingAddress,
+        },
+    });
+
+    // Step 2: Open Razorpay modal with returned dynamic keyId and authoritative total
+    await loadRazorpay();
+
+    return new Promise<{ orderId: string; order_id: string; success: boolean }>((resolve, reject) => {
+        const razorpay = new (window as any).Razorpay({
+            key: session.keyId,
+            amount: session.amountPaise,
+            currency: session.currency || "INR",
+            order_id: session.razorpayOrderId,
+            name: "Crazy Cutpiece",
+            description: `Order ${session.orderNumber}`,
+            prefill: customer,
+            theme: { color: "#1E5E41" },
+            modal: {
+                ondismiss: () => reject(new Error("Payment was cancelled.")),
+            },
+            handler: async (response: {
+                razorpay_order_id: string;
+                razorpay_payment_id: string;
+                razorpay_signature: string;
+            }) => {
+                try {
+                    // Step 3: Verify HMAC signature and confirm payment on backend
+                    const verification = await invokeApi<VerifyPaymentResponse>("payment/verify", {
+                        method: "POST",
+                        body: {
+                            orderId: session.orderId,
+                            razorpayOrderId: response.razorpay_order_id,
+                            razorpayPaymentId: response.razorpay_payment_id,
+                            razorpaySignature: response.razorpay_signature,
+                        },
+                    });
+
+                    const resolvedOrderId = verification.orderId || session.orderId;
+                    resolve({
+                        orderId: resolvedOrderId,
+                        order_id: resolvedOrderId,
+                        success: true,
+                    });
+                } catch (verifyError) {
+                    reject(verifyError);
+                }
+            },
         });
-    } catch (error) {
-        try {
-            await requireSupabase().rpc("cancel_pending_order", { p_order_id: order.id });
-        } catch {
-            // The server expiration job will release stock if cancellation cannot be reached.
-        }
-        throw error;
-    }
+
+        razorpay.on("payment.failed", (response: any) =>
+            reject(new Error(response.error?.description || "Payment failed."))
+        );
+        razorpay.open();
+    });
 }
+
